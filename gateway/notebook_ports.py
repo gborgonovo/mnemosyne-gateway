@@ -6,6 +6,7 @@
   rispondi     that answer
   cerca_fonti  documents, conversations and appointments the hub knows about
   apri_fonte   one of them, in full or in part
+  promemoria   what to remind the owner of, and when; the hub rings the bell
 """
 import json
 import logging
@@ -72,8 +73,7 @@ class NotebookPorts:
 
     def rispondi(self, grants: dict, proposta: str, esito: str, parole: str, testo: str = "") -> dict:
         self._require_reader(grants)
-        if "voce" not in (grants.get("tickets") or []):
-            raise GateDenied("Questa chiave non può riportare risposte.")
+        self._require_voice(grants)
         if not parole.strip():
             raise NotebookError("Servono le parole della risposta, alla lettera.")
         return self.hub.call("POST", f"/proposte/{int(proposta)}/risposta", json=_drop_empty(
@@ -92,6 +92,28 @@ class NotebookPorts:
         text, da, quanto = c.pop("testo") or "", max(0, da), max(1, min(quanto, SOURCE_PAGE))
         return {**{k: c[k] for k in ("id", "titolo", "data", "dove", "fonte", "chi_parla", "stato")},
                 "lunghezza": len(text), "da": da, "testo": text[da:da + quanto]}
+
+    def promemoria_nuovo(self, grants: dict, testo: str, quando: str, parole: str, anticipi: list = ()) -> dict:
+        self._require_reader(grants)
+        self._require_voice(grants)
+        if not parole.strip():
+            raise NotebookError("Servono le parole con cui è stato chiesto, alla lettera.")
+        return self.hub.call("POST", "/promemoria", json={
+            "testo": testo, "quando": quando, "parole": parole, "anticipi": list(anticipi), "tramite": grants.get("agent", "")})
+
+    def promemoria_attivi(self, grants: dict) -> dict:
+        self._require_reader(grants)
+        return self.hub.call("GET", "/promemoria")
+
+    def promemoria_chiuso(self, grants: dict, numero: int) -> dict:
+        self._require_reader(grants)
+        self._require_voice(grants)
+        return self.hub.call("POST", f"/promemoria/{int(numero)}/chiudi", json={})
+
+    @staticmethod
+    def _require_voice(grants: dict) -> None:
+        if "voce" not in (grants.get("tickets") or []):
+            raise GateDenied("Questa chiave non può parlare a nome del proprietario.")
 
     def _require_reader(self, grants: dict) -> None:
         """Proposals are private: only a key that reads the Private notebook sees them."""
@@ -125,6 +147,24 @@ class NotebookPorts:
             esito: str
             parole: str
             testo: str = ""
+
+        class Promemoria(BaseModel):
+            testo: str
+            quando: str
+            parole: str
+            anticipi: list = []
+
+        @r.post("/promemoria")
+        def promemoria(p: Promemoria, auth: dict = Depends(verify_api_key)):
+            return self.translate(self.promemoria_nuovo, auth, p.testo, p.quando, p.parole, p.anticipi)
+
+        @r.get("/promemoria")
+        def promemoria_attivi(auth: dict = Depends(verify_api_key)):
+            return self.translate(self.promemoria_attivi, auth)
+
+        @r.post("/promemoria/{numero}/chiudi")
+        def promemoria_chiuso(numero: int, auth: dict = Depends(verify_api_key)):
+            return self.translate(self.promemoria_chiuso, auth, numero)
 
         @r.post("/scritture")
         def scritture(s: Scrittura, auth: dict = Depends(verify_api_key)):
@@ -260,3 +300,31 @@ class NotebookPorts:
             parole: ciò che ha risposto, copiato alla lettera
             """
             return await answer(lambda g: self.rispondi(g, proposta, esito, parole, testo))
+
+        @tool
+        async def promemoria(testo: str, quando: str, parole: str, anticipi: str = "") -> str:
+            """Fa arrivare a OWNER un promemoria al momento giusto, su Telegram o per email. Solo se lo chiede lui.
+            Se non ha detto quando, chiedilo: non sceglierlo tu.
+
+            testo: che cosa ricordargli, breve
+            quando: come lo ha detto ('domani alle 9', 'il 5 marzo', "tra un'ora", 'ogni lunedì alle 8')
+            parole: ciò che OWNER ha scritto, copiato alla lettera
+            anticipi: per le cose importanti, giorni prima in cui avvisare anche ('30,7,1'); di solito vuoto
+            """
+            def crea(g):
+                try:
+                    giorni = [int(a) for a in anticipi.split(",") if a.strip()]
+                except ValueError:
+                    raise NotebookError("anticipi: servono numeri di giorni separati da virgola.")
+                return self.promemoria_nuovo(g, testo, quando, parole, giorni)
+            return await answer(crea)
+
+        @tool
+        async def promemoria_attivi() -> str:
+            """I promemoria che devono ancora arrivare a OWNER."""
+            return await answer(self.promemoria_attivi)
+
+        @tool
+        async def togli_promemoria(numero: int) -> str:
+            """Toglie un promemoria, se OWNER lo chiede. Il numero è l'id dato da `promemoria_attivi`."""
+            return await answer(lambda g: self.promemoria_chiuso(g, numero))

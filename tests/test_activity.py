@@ -117,6 +117,17 @@ class TestSources(unittest.TestCase):
                 self.assertRaises(GateDenied, ask)
         self.hub.call.assert_not_called()
 
+    def test_reminders_need_the_owner_s_voice(self):
+        silent = {**CLAUDE, "tickets": []}
+        for ask in (lambda: self.ports.promemoria_nuovo(silent, "bread", "domani", "ricordamelo"),
+                    lambda: self.ports.promemoria_chiuso(silent, 1)):
+            self.assertRaises(GateDenied, ask)
+        self.assertRaises(ValueError, self.ports.promemoria_nuovo, CLAUDE, "bread", "domani", " ")
+        self.hub.call.assert_not_called()
+        self.ports.promemoria_nuovo(CLAUDE, "bread", "domani", "ricordamelo", [7])
+        sent = self.hub.call.call_args.kwargs["json"]
+        self.assertEqual((sent["quando"], sent["parole"], sent["anticipi"]), ("domani", "ricordamelo", [7]))
+
 
 if __name__ == "__main__":
     unittest.main()
