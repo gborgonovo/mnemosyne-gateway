@@ -13,7 +13,7 @@ from core import node_service
 from core.gate import GateDenied, TicketRequired
 
 
-def create_mcp_server(kuzu_mgr, vector_store, am, gd, config, knowledge_dir, notebook=None, heat=None):
+def create_mcp_server(kuzu_mgr, vector_store, am, gd, config, knowledge_dir, notebook=None, heat=None, recall=None):
     # Security Configuration for Remote Access
     security = TransportSecuritySettings(
         enable_dns_rebinding_protection=True,
@@ -513,4 +513,6 @@ def create_mcp_server(kuzu_mgr, vector_store, am, gd, config, knowledge_dir, not
         notebook.install_mcp(mcp)
     if heat:
         heat.install_mcp(mcp)
+    if recall:
+        recall.install_mcp(mcp)
     return mcp

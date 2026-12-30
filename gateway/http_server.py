@@ -54,6 +54,7 @@ from watchdog.observers import Observer
 from pydantic import BaseModel, Field
 from gateway.mcp_app import create_mcp_server
 from gateway import notebook_ports
+from gateway import recall_ports
 from fastapi.middleware.cors import CORSMiddleware
 
 # Configuration
@@ -212,7 +213,9 @@ try:
 
     from workers.gardener import Gardener
     gd = Gardener(am, config=config, vector_store=vector_store)
-    mcp_instance = create_mcp_server(kuzu_mgr, vector_store, am, gd, config, KNOWLEDGE_DIR, notebook=notebook, heat=heat)
+    recall = recall_ports.build(config, os.path.join(BASE_DIR, "data"), vector_store, notebook, heat)
+    mcp_instance = create_mcp_server(kuzu_mgr, vector_store, am, gd, config, KNOWLEDGE_DIR, notebook=notebook, heat=heat,
+                                     recall=recall)
     if notebook:
         notebook.hub.start_retry()
     mcp_app = mcp_instance.streamable_http_app()
@@ -835,6 +838,8 @@ if notebook:
     notebook.install_rest(app, verify_api_key)
 if heat:
     heat.install_rest(app, verify_api_key)
+if recall:
+    recall.install_rest(app, verify_api_key)
 
 # Mount MCP behind the auth middleware. FastAPI's Depends(verify_api_key) does
 # NOT propagate to mounted sub-apps, so without this wrapper the entire MCP

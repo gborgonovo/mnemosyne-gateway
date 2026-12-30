@@ -37,6 +37,7 @@ class VectorStore:
         if ef:
             collection_kwargs["embedding_function"] = ef
         self.collection = self.client.get_or_create_collection(**collection_kwargs)
+        self.embedding_function = ef or getattr(self.collection, "_embedding_function", None)
         mode = (embedding_config or {}).get("mode", "default")
         logger.info(f"Initialized ChromaDB at {self.db_path} (embedding mode: {mode})")
 
@@ -77,6 +78,8 @@ class VectorStore:
             url = config.get("base_url", "http://localhost:11434")
             model = config.get("model_name", "nomic-embed-text")
             timeout = config.get("timeout", 300)
+            # How long the model stays loaded after a request, e.g. "15m". Unset: as the server is set.
+            extra = {"keep_alive": config["keep_alive"]} if config.get("keep_alive") else {}
 
             class OllamaEmbeddingFunctionWithTimeout:
                 def __init__(self, url, model_name, timeout):
@@ -92,7 +95,7 @@ class VectorStore:
                     for text in texts:
                         response = requests.post(
                             f"{self.url}/api/embeddings",
-                            json={"model": self.model_name, "prompt": text},
+                            json={"model": self.model_name, "prompt": text, **extra},
                             timeout=self.timeout
                         )
                         response.raise_for_status()

@@ -200,3 +200,13 @@ heat:
   # Every number in core/heat.py DEFAULTS can be overridden here, e.g.:
   # push: {scrittura: 0.5, uso: 0.3, apertura: 0.2}
   # step_factor: 0.5
+
+# Recall (needs heat): at every message, zero to two past decisions, promises or near dates
+# that matter now. The application asks POST /richiamo, or the MCP tool `richiama`.
+# With a local embedding model that unloads when idle, set embedding.keep_alive (e.g. "15m"):
+# past embed_seconds the message goes on by name only.
+recall:
+  enabled: false
+  # Every number in core/recall.py DEFAULTS can be overridden here, e.g.:
+  # bar: 0.55
+  # max_items: 2
