@@ -28,7 +28,7 @@ logger = logging.getLogger(__name__)
 
 DAY = 86400
 DEFAULTS = {
-    "push": {"scrittura": 0.5, "uso": 0.3, "apertura": 0.2},
+    "push": {"scrittura": 0.5, "uso": 0.3, "apertura": 0.2, "attivita": 0.2},
     "step_factor": 0.5,         # what is left at each step
     "max_steps": 3,
     "min_push": 0.02,
@@ -264,6 +264,15 @@ class Heat:
             self.db.execute("ROLLBACK")
             raise
         return 1 + len(received)
+
+    @_synchronized
+    def warm_once_a_day(self, node_id: str, source: str, day: str, words: str = "") -> int:
+        """Something the owner did, seen through a source: it counts once per day, note and source."""
+        conversation = f"{source}:{day}"
+        if self.db.execute("SELECT 1 FROM eventi WHERE nota=? AND tipo='attivita' AND conversazione=? LIMIT 1",
+                           (node_id, conversation)).fetchone():
+            return 0
+        return self.warm(node_id, "attivita", source, conversation, words)
 
     def _log(self, event: int, node_id: str, delta: float, path: List[str]) -> None:
         self.db.execute("INSERT INTO calori VALUES(?,?,?,?)", (event, node_id, delta, json.dumps(path)))

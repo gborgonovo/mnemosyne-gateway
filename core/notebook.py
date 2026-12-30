@@ -272,7 +272,9 @@ class Notebook:
         alias = note.frontmatter.get("alias") or []
         alias = [alias] if isinstance(alias, str) else list(alias)
         title = str(note.frontmatter.get("title") or stem.replace("_", " "))
-        return {"id": self.node_id(path), "path": path, "nome": title, "alias": alias,
+        paths = note.frontmatter.get("percorsi") or []
+        return {"percorsi": [paths] if isinstance(paths, str) else [str(p) for p in paths],
+                "id": self.node_id(path), "path": path, "nome": title, "alias": alias,
                 "chiavi": self.origins.names(note.frontmatter, stem) if self.origins
                 else {fold(n) for n in [stem, title, *alias]} - {""},
                 "tipo": note.type, "scope": note.frontmatter.get("scope", "Private"),

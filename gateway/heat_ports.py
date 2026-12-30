@@ -15,6 +15,7 @@ from pydantic import BaseModel
 
 from core import thermal_backup
 from core.authz import filter_by_read, territory_allows
+from core.activity import Recognizer
 from core.gate import GateDenied
 from core.heat import Heat, HeatError
 from core.mcp_auth import current_grants
@@ -43,12 +44,13 @@ def build(config: dict, knowledge_dir: str, data_dir: str, am, notebook_ports) -
     db_path = os.path.join(data_dir, "calore.db")
     is_new = not os.path.exists(db_path)
     am.heat = Heat(am.kuzu_mgr, db_path, cfg, am.decay_rates)
-    return HeatPorts(am.heat, notebook, origins, is_new)
+    return HeatPorts(am.heat, notebook, origins, is_new, Recognizer(notebook, cfg.get("activity") or {}))
 
 
 class HeatPorts:
-    def __init__(self, heat: Heat, notebook, origins: Origins, is_new: bool = False):
+    def __init__(self, heat: Heat, notebook, origins: Origins, is_new: bool = False, recognizer=None):
         self.heat, self.notebook, self.origins, self.is_new = heat, notebook, origins, is_new
+        self.recognizer = recognizer or Recognizer(notebook, {})
 
     def start(self, snapshot_path: str, graph_is_new: bool) -> None:
         """After the files are indexed: put back what the files cannot give, then import
@@ -166,6 +168,21 @@ class HeatPorts:
             self.heat.unrelated(node_id, other)
         return {"esito": "fatto", "nota": node_id}
 
+    def attivita(self, grants: dict, fatte: List[dict]) -> dict:
+        """What the owner did, as seen by the hub's sources: which notes it is about.
+        Recent activity warms them; old activity is only recognised."""
+        if "regola" not in (grants.get("tickets") or []):
+            raise GateDenied("Questa chiave non può riportare attività.")
+        known = self.recognizer.names()
+        result = []
+        for a in fatte:
+            notes = self.recognizer.recognise(a.get("percorsi") or [], a.get("testo") or "", known)
+            if a.get("scalda"):
+                for n in notes:
+                    self.heat.warm_once_a_day(n, a["fonte"], a["giorno"], f"attività del {a['giorno']}: {a['fonte']}")
+            result.append(notes)
+        return {"note": result}
+
     @staticmethod
     def _must_speak(grants: dict) -> None:
         if "voce" not in (grants.get("tickets") or []):
@@ -202,6 +219,13 @@ class HeatPorts:
         @r.post("/riprendi")
         def riprendi(s: Ripresa, auth: dict = Depends(verify_api_key)):
             return NotebookPorts.translate(self.riprendi, auth, s.note, s.parole, s.conversazione, s.quante)
+
+        class Attivita(BaseModel):
+            attivita: List[dict]
+
+        @r.post("/attivita")
+        def attivita(s: Attivita, auth: dict = Depends(verify_api_key)):
+            return NotebookPorts.translate(self.attivita, auth, s.attivita)
 
         @r.post("/comando")
         def comando(s: Comando, auth: dict = Depends(verify_api_key)):
