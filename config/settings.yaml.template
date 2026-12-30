@@ -180,3 +180,12 @@ retrieval:
   # How many candidates to fetch from ChromaDB before thermal re-ranking.
   # Higher values widen the re-rank window at a small latency cost.
   chroma_prefetch: 10
+
+# The notebook (Quaderno): notes that change only with their owner's yes. Off: nothing changes.
+notebook:
+  enabled: false
+  folder: "Quaderno"
+  owner: ""                 # name used in the tool descriptions
+  hub:
+    url: "http://127.0.0.1:4010"
+    key_env: "HUB_KEY"      # environment variable holding the gateway's key for the hub

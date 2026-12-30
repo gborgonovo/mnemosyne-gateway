@@ -40,6 +40,44 @@ def _safe_filename(name: str) -> str:
     return re.sub(r"[^\w\s-]", "", name).strip()
 
 
+# ─── Notebook protection ────────────────────────────────────────────────────
+# When the notebook is on, its notes change only through core.gate. The check sits
+# here, under both surfaces, so an older write tool cannot walk around it.
+_notebook = None
+
+
+def protect(notebook) -> None:
+    """Register the notebook to protect (core.notebook.Notebook), or None."""
+    global _notebook
+    _notebook = notebook
+
+
+def in_notebook(path: Optional[str]) -> bool:
+    return bool(_notebook and path and _notebook.contains(path))
+
+
+def refuse_notebook(path: str) -> None:
+    """For operations that never apply to the notebook from a port (delete, folders)."""
+    if in_notebook(path):
+        raise ValueError("Il quaderno non si modifica così: le note si tolgono solo a mano.")
+
+
+def _aims_at_notebook(name: str, folder: str) -> bool:
+    """Did the caller mean the notebook, or just use a name that also exists there?"""
+    if not _notebook:
+        return False
+    root = _normalize_segment(_notebook.folder)
+    first = re.split(r"__|/", (folder or name).strip().replace("\\", "/"))[0]
+    return _normalize_segment(first) == root
+
+
+def _find_for_upsert(knowledge_dir: str, name: str, folder: str) -> Optional[str]:
+    path = find_node_file(knowledge_dir, name)
+    if in_notebook(path) and not _aims_at_notebook(name, folder):
+        return None  # a homonym: the older tools keep creating their own node
+    return path
+
+
 # ─── Lookup ─────────────────────────────────────────────────────────────────
 
 def find_node_file(knowledge_dir: str, name: str) -> Optional[str]:
@@ -79,14 +117,18 @@ def find_node_file(knowledge_dir: str, name: str) -> Optional[str]:
 
     # 3) Bare basename: normalized comparison, consistent with node_id_from_path.
     target_norm = _normalize_segment(os.path.basename(cleaned))
+    homonym = None  # a notebook note yields to an older node with the same name
     for root, dirs, files in os.walk(knowledge_dir):
         dirs[:] = [x for x in dirs if not x.startswith('.')]  # .stversions, .trash, .git: mai nodi
         for f in files:
             if not _indexable(f):
                 continue
             if _normalize_segment(os.path.splitext(f)[0]) == target_norm:
+                if in_notebook(root):
+                    homonym = homonym or os.path.join(root, f)
+                    continue
                 return os.path.join(root, f)
-    return None
+    return homonym
 
 
 def read_markdown(knowledge_dir: str, name: str) -> Optional[str]:
@@ -111,7 +153,7 @@ def target_node_id(knowledge_dir: str, name: str, folder: str = "") -> str:
     """Path-based node_id a write to (name, folder) will land on: the existing
     file if one matches, else the resolved new path. Used for territory authz
     before anything is written. Raises ValueError on an invalid folder."""
-    existing = find_node_file(knowledge_dir, name)
+    existing = _find_for_upsert(knowledge_dir, name, folder)
     path = existing or resolve_write_path(knowledge_dir, name, folder)
     nid, _ = node_id_from_path(path, knowledge_dir)
     return nid
@@ -183,7 +225,8 @@ def resolve_scope(scope: Optional[str], scopes: str) -> str:
 # ─── Write / delete ───────────────────────────────────────────────────────────
 
 def upsert(knowledge_dir: str, name: str, body: str, frontmatter_updates: dict,
-           folder: str = "", defaults: Optional[dict] = None) -> tuple:
+           folder: str = "", defaults: Optional[dict] = None,
+           existing_path: Optional[str] = None) -> tuple:
     """Find-or-create a node markdown file, merging frontmatter (upsert by name).
 
     On UPDATE: starts from the file's existing frontmatter and applies
@@ -198,7 +241,20 @@ def upsert(knowledge_dir: str, name: str, body: str, frontmatter_updates: dict,
     Raises ValueError on an invalid folder for a new node.
     """
     body = strip_leading_frontmatter(body)
-    existing_path = find_node_file(knowledge_dir, name)
+    existing_path = existing_path or _find_for_upsert(knowledge_dir, name, folder)
+    target = existing_path or resolve_write_path(knowledge_dir, name, folder)
+    if in_notebook(target):
+        from core.gate import TicketRequired
+        if not existing_path:
+            raise ValueError("Una nota nuova del quaderno nasce con 'ricorda' o 'proponi'.")
+        operation = {"azione": "nota_intera", "nota": node_id_from_path(target, knowledge_dir)[0],
+                     "frontmatter": dict(frontmatter_updates)}
+        current = _notebook.read(target)
+        if body.strip() != current.body().strip():
+            # Remember which text it replaces: by the time it is confirmed the note
+            # may have grown, and those lines must not disappear.
+            operation.update(corpo=body, base=current.body_hash())
+        raise TicketRequired(operation)
     action = "updated" if existing_path else "created"
 
     frontmatter: dict = {}
@@ -213,9 +269,8 @@ def upsert(knowledge_dir: str, name: str, body: str, frontmatter_updates: dict,
 
     frontmatter.update(frontmatter_updates)
 
-    path = existing_path or resolve_write_path(knowledge_dir, name, folder)
-    atomic_write(path, render_markdown(frontmatter, body))
-    canonical, _ = node_id_from_path(path, knowledge_dir)
+    atomic_write(target, render_markdown(frontmatter, body))
+    canonical, _ = node_id_from_path(target, knowledge_dir)
     return canonical, action
 
 
@@ -308,6 +363,7 @@ def delete_node_file(knowledge_dir: str, name: str) -> bool:
     """Remove a node's markdown file. Returns True if a file was deleted."""
     path = find_node_file(knowledge_dir, name)
     if path and os.path.exists(path):
+        refuse_notebook(path)
         os.remove(path)
         return True
     return False
@@ -338,7 +394,7 @@ def update_node(knowledge_dir: str, name: str, content: Optional[str] = None,
         title = h1.group(1).strip() if h1 else fm.get("title")
         if title and fm.get("type") != "Observation":
             body = ensure_title_heading(content, title)
-    return upsert(knowledge_dir, name, body, frontmatter_updates or {})
+    return upsert(knowledge_dir, name, body, frontmatter_updates or {}, existing_path=path)
 
 
 # ─── Project folders ──────────────────────────────────────────────────────────
@@ -412,6 +468,7 @@ def create_project(knowledge_dir: str, name: str, description: str = "",
     """
     base_path = resolve_safe_folder(knowledge_dir, parent)
     safe_name = re.sub(r"[^\w\s-]", "", name).strip().replace(" ", "_")
+    refuse_notebook(os.path.join(base_path, safe_name))
 
     existing_dirs = [d for d in os.listdir(base_path)
                      if os.path.isdir(os.path.join(base_path, d)) and not d.startswith("_")]
@@ -445,6 +502,7 @@ def update_project(knowledge_dir: str, folder: str, description: str = "",
     """Update a project folder's _defaults.yaml in place (description and/or scope).
     Raises ValueError on a bad/absent folder. Returns the updated defaults."""
     folder_path = resolve_safe_folder(knowledge_dir, folder)
+    refuse_notebook(folder_path)
     defaults_path = os.path.join(folder_path, "_defaults.yaml")
     defaults = {}
     if os.path.exists(defaults_path):

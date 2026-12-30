@@ -7,12 +7,13 @@ from datetime import datetime
 
 from core.utils import resolve_safe_folder, atomic_write, render_markdown, ensure_title_heading
 from core.attention import thermal_rerank
-from core.mcp_auth import scope_filter, require_privileged, assert_write, read_filter_grants, get_agent
+from core.mcp_auth import scope_filter, require_privileged, assert_write, read_filter_grants, get_agent, current_grants
 from core.authz import filter_by_read, territory_allows
 from core import node_service
+from core.gate import GateDenied, TicketRequired
 
 
-def create_mcp_server(kuzu_mgr, vector_store, am, gd, config, knowledge_dir):
+def create_mcp_server(kuzu_mgr, vector_store, am, gd, config, knowledge_dir, notebook=None):
     # Security Configuration for Remote Access
     security = TransportSecuritySettings(
         enable_dns_rebinding_protection=True,
@@ -35,6 +36,13 @@ def create_mcp_server(kuzu_mgr, vector_store, am, gd, config, knowledge_dir):
         folder for a new node; the calling tool turns it into a JSON error."""
         node_service.upsert(knowledge_dir, name, body, frontmatter,
                             folder=folder, defaults=defaults)
+
+    def _pending(e: TicketRequired) -> str:
+        """An older tool aimed at the notebook: the write waits for a yes."""
+        try:
+            return json.dumps(notebook.pending(e, current_grants.get()), ensure_ascii=False)
+        except (GateDenied, ValueError) as err:
+            return json.dumps({"status": "error", "message": str(err)}, ensure_ascii=False)
 
     def _parse_relations(relations_str: str, source: str = None) -> list:
         return node_service.parse_relations(relations_str, source)
@@ -115,7 +123,10 @@ def create_mcp_server(kuzu_mgr, vector_store, am, gd, config, knowledge_dir):
             if denied:
                 return denied
 
-        updated = node_service.update_project(knowledge_dir, folder, description, scope)
+        try:
+            updated = node_service.update_project(knowledge_dir, folder, description, scope)
+        except ValueError as e:
+            return json.dumps({"status": "error", "message": str(e)}, ensure_ascii=False)
         return json.dumps({"status": "success", "message": f"Project '{folder}' updated.", "current": updated})
 
     @mcp.tool()
@@ -175,6 +186,8 @@ def create_mcp_server(kuzu_mgr, vector_store, am, gd, config, knowledge_dir):
         try:
             write_markdown(obs_id, frontmatter, content)
             return f"Observation recorded as {obs_id}.md in scope '{scope}'."
+        except TicketRequired as e:
+            return _pending(e)
         except Exception as e:
             return f"Error recording observation: {e}"
 
@@ -216,6 +229,8 @@ def create_mcp_server(kuzu_mgr, vector_store, am, gd, config, knowledge_dir):
         try:
             write_markdown(name, frontmatter, body, folder=folder)
             return json.dumps({"status": "success", "message": f"Node '{name}' created with type '{node_type}'."})
+        except TicketRequired as e:
+            return _pending(e)
         except Exception as e:
             return json.dumps({"status": "error", "message": str(e)})
 
@@ -332,6 +347,10 @@ def create_mcp_server(kuzu_mgr, vector_store, am, gd, config, knowledge_dir):
         denied = assert_write(_node_scope(name), _territory_id(path))
         if denied:
             return denied
+        try:
+            node_service.refuse_notebook(path)
+        except ValueError as e:
+            return json.dumps({"status": "error", "message": str(e)}, ensure_ascii=False)
         os.remove(path)
         return json.dumps({"status": "success", "message": f"File '{name}.md' deleted."}, indent=2)
 
@@ -356,6 +375,8 @@ def create_mcp_server(kuzu_mgr, vector_store, am, gd, config, knowledge_dir):
         try:
             node_service.update_node(knowledge_dir, name, frontmatter_updates=properties_dict)
             return json.dumps({"status": "success", "message": f"File '{name}.md' frontmatter updated."})
+        except TicketRequired as e:
+            return _pending(e)
         except Exception as e:
              return json.dumps({"error": str(e)})
 
@@ -392,6 +413,8 @@ def create_mcp_server(kuzu_mgr, vector_store, am, gd, config, knowledge_dir):
             node_service.update_node(knowledge_dir, name, content=content,
                                      frontmatter_updates=properties_dict, keep_title=True)
             return json.dumps({"status": "success", "message": f"Node '{name}' updated."})
+        except TicketRequired as e:
+            return _pending(e)
         except Exception as e:
             return json.dumps({"error": str(e)})
 
@@ -430,6 +453,8 @@ def create_mcp_server(kuzu_mgr, vector_store, am, gd, config, knowledge_dir):
         try:
             write_markdown(name, frontmatter, body, folder=folder, defaults={"status": "active"})
             return json.dumps({"status": "success", "message": f"Goal '{name}' created."})
+        except TicketRequired as e:
+            return _pending(e)
         except Exception as e:
             return json.dumps({"status": "error", "message": str(e)})
 
@@ -474,6 +499,8 @@ def create_mcp_server(kuzu_mgr, vector_store, am, gd, config, knowledge_dir):
         try:
             write_markdown(name, frontmatter, body, folder=folder, defaults={"status": "todo"})
             return json.dumps({"status": "success", "message": f"Task '{name}' created and linked to '{goal_name}'."})
+        except TicketRequired as e:
+            return _pending(e)
         except Exception as e:
             return json.dumps({"status": "error", "message": str(e)})
 
@@ -482,4 +509,6 @@ def create_mcp_server(kuzu_mgr, vector_store, am, gd, config, knowledge_dir):
         """Updates the status of a Task or Goal."""
         return update_knowledge_frontmatter(name, json.dumps({"status": status}))
 
+    if notebook:
+        notebook.install_mcp(mcp)
     return mcp

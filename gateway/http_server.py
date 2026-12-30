@@ -52,6 +52,7 @@ from workers.file_watcher import WikiSyncHandler, _is_indexable_md
 from watchdog.observers import Observer
 from pydantic import BaseModel, Field
 from gateway.mcp_app import create_mcp_server
+from gateway import notebook_ports
 from fastapi.middleware.cors import CORSMiddleware
 
 # Configuration
@@ -98,7 +99,8 @@ if AUTH_REQUIRED:
 # Pre-resolve every key to normalized grants {scopes, read, write} once, for
 # O(1) lookup per request. Lenient (missing territory -> "*") only in dev
 # (auth_required false); strict fail-closed default ([]) in production.
-API_GRANTS = {k: {**normalize_key_config(v, lenient=not AUTH_REQUIRED), "agent": agent_label(k)}
+API_GRANTS = {k: {**normalize_key_config(v, lenient=not AUTH_REQUIRED), "agent": agent_label(k),
+                  "tickets": list(v.get("tickets") or []) if isinstance(v, dict) else []}
               for k, v in api_keys.items()}
 
 def verify_api_key(x_api_key: Optional[str] = Header(None)) -> Dict[str, Any]:
@@ -164,6 +166,10 @@ try:
     llm = get_llm_provider(butler_config, root_config=config)
     logger.info(f"LLM provider: {llm.get_info()}")
 
+    # The notebook and its gate (off unless notebook.enabled): before the watcher, so
+    # its folders and defaults exist when the first scan runs.
+    notebook = notebook_ports.build(config, KNOWLEDGE_DIR, os.path.join(BASE_DIR, "data"))
+
     # File Watcher runs inside the Gateway to hold the exclusive KuzuDB writer lock
     logger.info(f"Starting internal FileWatcher on {KNOWLEDGE_DIR}...")
     event_handler = WikiSyncHandler(kuzu_mgr, vector_store, KNOWLEDGE_DIR, am=am, llm=llm)
@@ -199,7 +205,9 @@ try:
 
     from workers.gardener import Gardener
     gd = Gardener(am, config=config, vector_store=vector_store)
-    mcp_instance = create_mcp_server(kuzu_mgr, vector_store, am, gd, config, KNOWLEDGE_DIR)
+    mcp_instance = create_mcp_server(kuzu_mgr, vector_store, am, gd, config, KNOWLEDGE_DIR, notebook=notebook)
+    if notebook:
+        notebook.hub.start_retry()
     mcp_app = mcp_instance.streamable_http_app()
 
     # Gardener background thread: runs run_once() every interval_seconds (default 3600)
@@ -505,6 +513,10 @@ def delete_node_api(name: str, scopes: Optional[str] = None, api_auth: Dict[str,
     del_node_id, _ = node_id_from_path(path, KNOWLEDGE_DIR)
     _assert_write(node_scope, del_node_id, api_auth)
 
+    try:
+        node_service.refuse_notebook(path)
+    except ValueError as e:
+        raise HTTPException(status_code=403, detail=str(e))
     os.remove(path)
     return {"status": "success", "message": f"Node '{name}' deleted"}
 
@@ -806,8 +818,14 @@ def update_project_api(proj: ProjectUpdate, api_auth: Dict[str, List[str]] = Dep
     _assert_write(defaults.get("scope", "Private"), territory, api_auth)
     if proj.scope:
         _assert_write(proj.scope, territory, api_auth)
-    updated = node_service.update_project(KNOWLEDGE_DIR, proj.folder, proj.description, proj.scope)
+    try:
+        updated = node_service.update_project(KNOWLEDGE_DIR, proj.folder, proj.description, proj.scope)
+    except ValueError as e:
+        raise HTTPException(status_code=403, detail=str(e))
     return {"status": "success", "folder": proj.folder, "current": updated}
+
+if notebook:
+    notebook.install_rest(app, verify_api_key)
 
 # Mount MCP behind the auth middleware. FastAPI's Depends(verify_api_key) does
 # NOT propagate to mounted sub-apps, so without this wrapper the entire MCP
