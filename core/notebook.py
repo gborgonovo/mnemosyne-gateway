@@ -176,6 +176,10 @@ def fold(name: str) -> str:
 
 
 class Notebook:
+    # core.origins.Origins once the vault is imported: the notebook then also knows the
+    # notes that were there before it, where they are.
+    origins = None
+
     def __init__(self, knowledge_dir: str, folder: str = "Quaderno", owner: str = ""):
         self.knowledge_dir = os.path.abspath(knowledge_dir)
         self.folder, self.owner = folder, owner
@@ -212,6 +216,15 @@ class Notebook:
         return next((r for r in rules if r.get("id") == rule_id and r.get("attiva") is True), None)
 
     def contains(self, path: str) -> bool:
+        """Is this path under the gate? The notebook's folder, the owner's voice folders,
+        and any older note that already holds a line of theirs."""
+        path = os.path.abspath(path)
+        if self.is_own(path):
+            return True
+        return bool(self.origins) and (self.origins.is_voice(path) or (
+            path.endswith(".md") and os.path.exists(self.provenance_path(path))))
+
+    def is_own(self, path: str) -> bool:
         path = os.path.abspath(path)
         return path == self.root or path.startswith(self.root + os.sep)
 
@@ -219,7 +232,10 @@ class Notebook:
         return node_id_from_path(path, self.knowledge_dir)[0]
 
     def provenance_path(self, path: str) -> str:
-        rel = os.path.splitext(os.path.relpath(path, self.root))[0]
+        if self.is_own(path):
+            rel = os.path.splitext(os.path.relpath(path, self.root))[0]
+        else:
+            rel = os.path.join("_vault", os.path.splitext(os.path.relpath(path, self.knowledge_dir))[0])
         return os.path.join(self.root, PROVENANCE_DIR, rel + ".jsonl")
 
     # ─── Name index ───────────────────────────────────────────────────────────
@@ -228,8 +244,10 @@ class Notebook:
         """Every note with its names, type and position. Re-reads changed files only."""
         with self._lock:
             seen = {}
-            for root, dirs, files in os.walk(self.root):
+            for root, dirs, files in os.walk(self.knowledge_dir if self.origins else self.root):
                 dirs[:] = [d for d in dirs if not d.startswith((".", "_"))]
+                if self.origins and self.origins.is_collaborator(root):
+                    continue
                 for f in files:
                     if not f.endswith(".md") or ".sync-conflict-" in f:
                         continue
@@ -255,7 +273,8 @@ class Notebook:
         alias = [alias] if isinstance(alias, str) else list(alias)
         title = str(note.frontmatter.get("title") or stem.replace("_", " "))
         return {"id": self.node_id(path), "path": path, "nome": title, "alias": alias,
-                "chiavi": {fold(n) for n in [stem, title, *alias]} - {""},
+                "chiavi": self.origins.names(note.frontmatter, stem) if self.origins
+                else {fold(n) for n in [stem, title, *alias]} - {""},
                 "tipo": note.type, "scope": note.frontmatter.get("scope", "Private"),
                 "posizione": note.position()}
 
@@ -316,6 +335,8 @@ class Notebook:
         if entry:
             with open(path, encoding="utf-8") as f:
                 before = f.read()
+            if self.origins and self.origins.app(path):
+                raise NotebookError(f"'{name}' si modifica dalla sua applicazione ({self.origins.app(path)}).")
             note = Note.parse(before)
             records = self.provenance(path)
             if origin.proposta and self._already_in(note, records, origin.proposta):

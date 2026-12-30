@@ -51,8 +51,8 @@ class Gardener:
         in KuzuDB with weight = similarity score.
         Only runs when a vector_store is available.
         """
-        if not self.vector_store:
-            return
+        if not self.vector_store or self.am.heat:
+            return  # with the new heat, similarity alone makes no link
 
         hot_threshold = self.config.get("attention", {}).get("activation_threshold", 0.5)
         hot_nodes = self.am.kuzu_mgr.get_active_nodes(threshold=hot_threshold)

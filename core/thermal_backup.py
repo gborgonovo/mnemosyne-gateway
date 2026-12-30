@@ -17,6 +17,7 @@ date-based approximation of scripts/seed_thermal_activation.py.
 """
 import json
 import logging
+import os
 from datetime import datetime
 
 from core.utils import atomic_write
@@ -27,7 +28,7 @@ _FIELDS = ("activation", "last_interaction", "interaction_count", "last_decay_ap
            "query_count", "last_accessed_agent", "query_count_by_agent", "last_resurfaced_at")
 
 
-def export(kuzu_mgr, path: str) -> dict:
+def export(kuzu_mgr, path: str, heat=None) -> dict:
     """Write a JSON snapshot of every node's thermal state to `path` (atomically).
 
     Best-effort: never raises to the caller (gardener/shutdown). Returns a summary
@@ -40,6 +41,9 @@ def export(kuzu_mgr, path: str) -> dict:
             "snapshot_at": datetime.now().isoformat(timespec="seconds"),
             "nodes": {r["name"]: {k: r[k] for k in _FIELDS} for r in rows},
         }
+        if heat:
+            payload.update(version=2, heat=heat.snapshot())
+            _write_history(path, rows)
         atomic_write(path, json.dumps(payload, indent=1))
         logger.info(f"Thermal state exported: {len(rows)} nodes -> {path}")
         return {"nodes": len(rows), "skipped": False}
@@ -48,7 +52,16 @@ def export(kuzu_mgr, path: str) -> dict:
         return {"nodes": 0, "skipped": True}
 
 
-def restore(kuzu_mgr, path: str) -> dict:
+def _write_history(path: str, rows: list) -> None:
+    """One small file a day, so the years can tell where the attention went."""
+    folder = os.path.join(os.path.dirname(path), "calore")
+    os.makedirs(folder, exist_ok=True)
+    warm = {r["name"]: round(r["activation"], 3) for r in rows if (r["activation"] or 0) >= 0.05}
+    atomic_write(os.path.join(folder, f"{datetime.now():%Y-%m-%d}.json"),
+                 json.dumps(dict(sorted(warm.items())), ensure_ascii=False, indent=0))
+
+
+def restore(kuzu_mgr, path: str, heat=None) -> dict:
     """Restore thermal fields into KuzuDB from a JSON snapshot.
 
     Applies each snapshot entry to the node of the same id if it still exists in
@@ -77,5 +90,7 @@ def restore(kuzu_mgr, path: str) -> dict:
             last_resurfaced_at=fields.get("last_resurfaced_at", 0.0) or 0.0,
         )
         restored += 1
+    if heat and payload.get("heat"):
+        heat.restore(payload["heat"])
     logger.info(f"Thermal state restored: {restored} nodes, {skipped} skipped (absent).")
     return {"restored": restored, "skipped": skipped}

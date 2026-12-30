@@ -73,7 +73,7 @@ def _aims_at_notebook(name: str, folder: str) -> bool:
 
 def _find_for_upsert(knowledge_dir: str, name: str, folder: str) -> Optional[str]:
     path = find_node_file(knowledge_dir, name)
-    if in_notebook(path) and not _aims_at_notebook(name, folder):
+    if path and _notebook and _notebook.is_own(path) and not _aims_at_notebook(name, folder):
         return None  # a homonym: the older tools keep creating their own node
     return path
 
@@ -124,7 +124,7 @@ def find_node_file(knowledge_dir: str, name: str) -> Optional[str]:
             if not _indexable(f):
                 continue
             if _normalize_segment(os.path.splitext(f)[0]) == target_norm:
-                if in_notebook(root):
+                if _notebook and _notebook.is_own(root):
                     homonym = homonym or os.path.join(root, f)
                     continue
                 return os.path.join(root, f)
@@ -243,7 +243,10 @@ def upsert(knowledge_dir: str, name: str, body: str, frontmatter_updates: dict,
     body = strip_leading_frontmatter(body)
     existing_path = existing_path or _find_for_upsert(knowledge_dir, name, folder)
     target = existing_path or resolve_write_path(knowledge_dir, name, folder)
-    if in_notebook(target):
+    if not existing_path and in_notebook(target) and not _notebook.is_own(target):
+        # A new note in one of the owner's voice folders is allowed, and says who wrote it.
+        defaults = {**(defaults or {}), "origine": "assistente"}
+    elif in_notebook(target):
         from core.gate import TicketRequired
         if not existing_path:
             raise ValueError("Una nota nuova del quaderno nasce con 'ricorda' o 'proponi'.")

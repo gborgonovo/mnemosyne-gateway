@@ -47,6 +47,7 @@ class KuzuManager:
 
     def __init__(self, db_path="./data/kuzu_main", buffer_pool_size: int = None):
         self._lock = threading.RLock()
+        self.edges_version = 0  # bumped at every change of the links, so readers can cache them
         self.db_path = os.path.abspath(db_path)
         parent_dir = os.path.dirname(self.db_path)
         os.makedirs(parent_dir, exist_ok=True)
@@ -246,7 +247,7 @@ class KuzuManager:
         self.conn.execute(query, parameters={"name": name, "level": level})
 
     @_synchronized
-    def seed_activation(self, name: str, level: float, reference_ts: float):
+    def seed_activation(self, name: str, level: float, reference_ts: float, decayed_at: float = None):
         """Set a node's activation and pin its decay clock to reference_ts.
 
         Used by the thermal re-seed utility after a graph rebuild: setting both
@@ -254,11 +255,13 @@ class KuzuManager:
         subsequent apply_decay_per_node() compute decay from that timestamp,
         so the node lands at the activation it would have if it had been touched
         at reference_ts and decayed naturally since. No-op if the node is absent.
+        decayed_at: pass it when `level` already accounts for the decay up to then.
         """
         self.conn.execute(
             "MATCH (n:Node {name: $name}) "
-            "SET n.activation = $level, n.last_interaction = $ts, n.last_decay_applied = $ts",
-            parameters={"name": normalize_node_name(name), "level": level, "ts": reference_ts},
+            "SET n.activation = $level, n.last_interaction = $ts, n.last_decay_applied = $dts",
+            parameters={"name": normalize_node_name(name), "level": level, "ts": reference_ts,
+                        "dts": reference_ts if decayed_at is None else decayed_at},
         )
 
     @_synchronized
@@ -353,7 +356,7 @@ class KuzuManager:
 
     @_synchronized
     def update_interaction(self, name: str, boost: float, update_timestamp: bool = True, floor: float = 0.0,
-                           agent: str = "", is_query: bool = False):
+                           agent: str = "", is_query: bool = False, now: float = None):
         """Apply activation boost. If update_timestamp, record this as a direct interaction.
 
         floor: lift the resulting activation to at least this value (used for the
@@ -370,7 +373,7 @@ class KuzuManager:
         new_activation = min((node.get("activation_level") or 0.0) + boost, 1.0)
         if floor:
             new_activation = max(new_activation, floor)
-        now = time.time()
+        now = time.time() if now is None else now
         if update_timestamp:
             params = {"name": norm_name, "act": new_activation, "now": now,
                       "q": 1 if is_query else 0, "agent": agent or ""}
@@ -393,6 +396,21 @@ class KuzuManager:
                 "MATCH (n:Node {name: $name}) SET n.activation = $act",
                 parameters={"name": norm_name, "act": new_activation},
             )
+
+    @_synchronized
+    def count_query(self, name: str, agent: str = ""):
+        """Count a search hit. Heat and last_interaction stay as they are: being found by
+        a search is not being taken up by a person."""
+        norm_name = normalize_node_name(name)
+        if not self.get_node(norm_name):
+            return
+        params, extra = {"name": norm_name}, ""
+        if agent:
+            params["qba"] = self._bump_query_count_by_agent(norm_name, agent)
+            extra = ", n.query_count_by_agent = $qba"
+        self.conn.execute(
+            f"MATCH (n:Node {{name: $name}}) SET n.query_count = COALESCE(n.query_count, 0) + 1{extra}",
+            parameters=params)
 
     @_synchronized
     def mark_resurfaced(self, names: list, ts: float = None):
@@ -465,6 +483,7 @@ class KuzuManager:
     def delete_node(self, name: str):
         norm_name = normalize_node_name(name)
         try:
+            self.edges_version += 1
             self.conn.execute("MATCH (n:Node {name: $name})-[r:RELATES]->() DELETE r", parameters={"name": norm_name})
             self.conn.execute("MATCH ()-[r:RELATES]->(n:Node {name: $name}) DELETE r", parameters={"name": norm_name})
             self.conn.execute("MATCH (n:Node {name: $name}) DELETE n", parameters={"name": norm_name})
@@ -477,6 +496,7 @@ class KuzuManager:
 
     @_synchronized
     def add_edge(self, source_name: str, target_name: str, relation_type: str, weight: float = 1.0):
+        self.edges_version += 1
         self.add_node(source_name)
         self.add_node(target_name)
         query = """
@@ -491,6 +511,15 @@ class KuzuManager:
             "rel_type": relation_type,
             "weight": weight,
         })
+
+    @_synchronized
+    def get_all_edges(self) -> list:
+        """Every directed edge as (source, target, type)."""
+        res = self.conn.execute("MATCH (a:Node)-[r:RELATES]->(b:Node) RETURN a.name, b.name, r.type")
+        edges = []
+        while res.has_next():
+            edges.append(tuple(res.get_next()))
+        return edges
 
     @_synchronized
     def get_outgoing_edges(self, name: str) -> list:
@@ -514,6 +543,7 @@ class KuzuManager:
     @_synchronized
     def delete_edge(self, source_name: str, target_name: str, relation_type: str):
         """Remove a single directed RELATES edge of a specific type."""
+        self.edges_version += 1
         self.conn.execute(
             """
             MATCH (a:Node {name: $source})-[r:RELATES {type: $rel_type}]->(b:Node {name: $target})
@@ -707,10 +737,12 @@ class KuzuManager:
     # ─── Decay ────────────────────────────────────────────────────────────────
 
     @_synchronized
-    def apply_decay_per_node(self, decay_rates: dict):
+    def apply_decay_per_node(self, decay_rates: dict, overrides: dict = None, now: float = None):
         """
         Apply type-specific decay proportional to real time elapsed since last decay.
         Retroactively handles downtime: uses last_decay_applied as the reference point.
+        overrides: {node: hourly rate} for nodes that do not follow their type. A rate of 0
+        keeps the node still and moves its clock, so nothing is owed when it starts again.
         """
         query = """
         MATCH (n:Node)
@@ -722,18 +754,19 @@ class KuzuManager:
             row = res.get_next()
             rows.append((row[0], row[1], row[2], row[3], row[4]))
 
-        now = time.time()
+        now = time.time() if now is None else now
+        overrides = overrides or {}
         default_rate = decay_rates.get("Node", 0.0025)
 
         for name, activation, node_type, last_decay, last_interaction in rows:
             # Reference nodes used to be exempt from decay (evergreen). They now
             # decay slowly (see decay_rates["Reference"]) so they can cool down
             # if unused instead of permanently dominating the hot set.
-            rate = decay_rates.get(node_type or "Node", default_rate)
+            rate = overrides.get(name, decay_rates.get(node_type or "Node", default_rate))
             # Use the most recent of last_decay_applied and last_interaction so that
             # a fresh interaction resets the decay clock (no decay accumulates during active use).
             reference = max(last_decay or now, last_interaction or 0)
-            hours_elapsed = (now - reference) / 3600
+            hours_elapsed = max(0.0, now - reference) / 3600
             factor = (1 - rate) ** hours_elapsed
             new_activation = max((activation or 0.0) * factor, 0.0)
             self.conn.execute(

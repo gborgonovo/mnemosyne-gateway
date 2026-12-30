@@ -15,6 +15,7 @@ from watchdog.events import FileSystemEventHandler
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 
 from core.kuzu_manager import KuzuManager
+from core.notebook import fold
 from core.vector_store import VectorStore
 from core.utils import normalize_node_name, node_id_from_path, _normalize_segment, strip_leading_frontmatter, atomic_write, render_markdown
 
@@ -64,6 +65,9 @@ class WikiSyncHandler(FileSystemEventHandler):
         self.knowledge_dir = knowledge_dir
         self.am = am
         self.llm = llm
+        self.heat = getattr(am, "heat", None)
+        self.origins = None             # core.origins.Origins, when the vault has been imported
+        self._names: dict = {}          # fold(title or alias) -> {node ids}, for links by another name
         self._enrich_queue = queue.Queue()
         # Maps normalized basename -> [path_based_node_id, ...].
         # Built during startup; maintained incrementally on create/delete/move.
@@ -124,6 +128,8 @@ class WikiSyncHandler(FileSystemEventHandler):
             if no_survivor:
                 self.kuzu_mgr.delete_node(node_id)
                 self.vector_store.delete_node(node_id)
+                if self.heat:
+                    self.heat.note_gone(node_id)
                 logger.info(f"Node '{node_id}' removed from DBs.")
             else:
                 survivors = sorted(self._node_id_paths.get(node_id, []))
@@ -150,6 +156,7 @@ class WikiSyncHandler(FileSystemEventHandler):
         dst_id, dst_display = node_id_from_path(event.dest_path, self.knowledge_dir)
         src_rel_path = os.path.relpath(event.src_path, self.knowledge_dir)
         no_survivor = self._unregister_path(src_id, src_rel_path)
+        moved = self.kuzu_mgr.get_node(src_id) if self.heat and src_id != dst_id and no_survivor else None
         if src_id != dst_id:
             # Remove old node from DB and index, unless another file still
             # backs the same (pre-move) node_id.
@@ -167,6 +174,12 @@ class WikiSyncHandler(FileSystemEventHandler):
             self._basename_index.setdefault(dst_key, [])
             if dst_id not in self._basename_index[dst_key]:
                 self._basename_index[dst_key].append(dst_id)
+        if moved and self.heat.note(src_id):
+            self.heat.note_moved(src_id, dst_id)
+            self._sync_file(event.dest_path, is_startup_sync=True)
+            self.kuzu_mgr.seed_activation(dst_id, moved["activation_level"] or 0.0,
+                                          moved["last_interaction"] or 0.0, time.time())
+            return
         self._sync_file(event.dest_path, is_startup_sync=False)
 
     # ─── Node-id collision tracking ────────────────────────────────────────────
@@ -275,6 +288,8 @@ class WikiSyncHandler(FileSystemEventHandler):
         for gid in sorted(ghosts):
             self.kuzu_mgr.delete_node(gid)
             self.vector_store.delete_node(gid)
+            if self.heat:
+                self.heat.note_gone(gid)
             logger.info(f"Ghost removed: '{gid}' (no file on disk).")
 
         logger.info(f"Ghost reconcile: removed {len(ghosts)} node(s) with no file.")
@@ -302,8 +317,19 @@ class WikiSyncHandler(FileSystemEventHandler):
                 self._basename_index.setdefault(basename_key, [])
                 if node_id not in self._basename_index[basename_key]:
                     self._basename_index[basename_key].append(node_id)
+                if self.origins:
+                    fm, _, _, _ = self._parse_markdown(fp)
+                    self._register_names(node_id, fm or {})
         logger.info(f"Basename index built: {len(self._basename_index)} unique basenames, "
                     f"{sum(len(v) for v in self._basename_index.values())} total entries.")
+
+    def _register_names(self, node_id: str, fm: dict):
+        for ids in self._names.values():
+            ids.discard(node_id)
+        # Its id is a name too: applications link by full id, and _normalize_segment
+        # squeezes the "__", which used to send those links to an empty placeholder.
+        for name in self.origins.names(fm) | {fold(node_id)}:
+            self._names.setdefault(name, set()).add(node_id)
 
     def _resolve_wikilink(self, basename: str, source_filepath: str) -> list:
         """Resolve a wikilink target (display basename) to path-based node ID(s).
@@ -321,6 +347,13 @@ class WikiSyncHandler(FileSystemEventHandler):
         """
         norm_base = _normalize_segment(basename)
         candidates = list(self._basename_index.get(norm_base, []))
+
+        if self.origins:
+            if not candidates:
+                candidates = sorted(self._names.get(fold(basename.split("#")[0]), ()))
+            own = [c for c in candidates if c.startswith(self.origins.notebook_prefix)]
+            if own:
+                return own  # the notebook's note stands for its homonyms elsewhere
 
         if not candidates:
             return [norm_base]  # stub: will be filled when the file is created
@@ -507,20 +540,35 @@ class WikiSyncHandler(FileSystemEventHandler):
         # boost or proximity propagation: heat must measure Giorgio's interest, not what a
         # program touched. Once he edits the body, the hashes differ and heat works as usual.
         machine_write = frontmatter.get('machine_body_hash') == body_hash
-        self.kuzu_mgr.add_node(node_id, initial_activation=0.0 if machine_write else 0.5, node_type=node_type,
+        # With the new heat every note is born cold: the push below, or the import, warms it.
+        born = 0.0 if machine_write or self.heat else 0.5
+        self.kuzu_mgr.add_node(node_id, initial_activation=born, node_type=node_type,
                                scope=scope, display_name=title, project=project)
         self.kuzu_mgr.update_node_metadata(node_id, node_type=node_type, scope=scope, project=project)
 
         def _ensure_stub(target_id: str):
             if not self.kuzu_mgr.get_node(target_id):
-                self.kuzu_mgr.add_node(target_id, node_type="Node", scope=scope, project=project)
+                self.kuzu_mgr.add_node(target_id, node_type="Node", scope=scope, project=project,
+                                       initial_activation=0.0 if self.heat else 0.5)
 
         # Resolve wikilinks and frontmatter relations to path-based IDs, then
         # build the desired set of outgoing edges.
         desired = {}  # (target_node_id, edge_type) -> weight
+        makers = {}   # target_node_id -> who made the link, the most trusted if several
+        origin = self.origins.of(filepath, frontmatter) if self.origins else None
+        if origin:
+            self._register_names(node_id, frontmatter)
+
+        def _made_by(target_id: str, maker: str):
+            rank = {"modello": 0, "programma": 1, "assistente": 2, "importata": 3, "proprietario": 4}
+            if rank[maker] >= rank.get(makers.get(target_id), -1):
+                makers[target_id] = maker
+
         for wl_display in raw_wikilinks:
             for tid in self._resolve_wikilink(wl_display, filepath):
                 desired[(tid, "LINKED_TO")] = 0.8
+                if origin:
+                    _made_by(tid, origin["origine"])
 
         relations = frontmatter.get('relations', [])
         if isinstance(relations, list):
@@ -530,6 +578,8 @@ class WikiSyncHandler(FileSystemEventHandler):
                 if target:
                     for tid in self._resolve_wikilink(target, filepath):
                         desired[(tid, rel_type)] = 1.0
+                        if origin:
+                            _made_by(tid, "modello" if rel.get("source") == "llm" else origin["origine"])
 
         # Reconcile: remove stale file-derived edges; keep ephemeral ones.
         for edge in self.kuzu_mgr.get_outgoing_edges(node_id):
@@ -542,6 +592,9 @@ class WikiSyncHandler(FileSystemEventHandler):
         for (target_id, rel_type), weight in desired.items():
             _ensure_stub(target_id)
             self.kuzu_mgr.add_edge(node_id, target_id, rel_type, weight=weight)
+
+        if self.heat and origin:
+            self.heat.note_synced(node_id, title, node_type, origin, frontmatter, makers)
 
         # Activation boost for real body edits only (not cold boot, not system rewrites)
         if not is_startup_sync and body_changed and not machine_write:

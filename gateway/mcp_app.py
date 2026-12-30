@@ -13,7 +13,7 @@ from core import node_service
 from core.gate import GateDenied, TicketRequired
 
 
-def create_mcp_server(kuzu_mgr, vector_store, am, gd, config, knowledge_dir, notebook=None):
+def create_mcp_server(kuzu_mgr, vector_store, am, gd, config, knowledge_dir, notebook=None, heat=None):
     # Security Configuration for Remote Access
     security = TransportSecuritySettings(
         enable_dns_rebinding_protection=True,
@@ -161,7 +161,7 @@ def create_mcp_server(kuzu_mgr, vector_store, am, gd, config, knowledge_dir, not
             content = read_markdown(node_id)
             if content:
                 output += f"### FILE: {display}.md (score: {r['score']:.3f})\n```markdown\n{content}\n```\n\n"
-                am.record_interaction(node_id, interaction_type="mcp_query", agent=get_agent())
+                am.record_search(node_id, query, agent=get_agent())
         return output
 
     @mcp.tool()
@@ -511,4 +511,6 @@ def create_mcp_server(kuzu_mgr, vector_store, am, gd, config, knowledge_dir, not
 
     if notebook:
         notebook.install_mcp(mcp)
+    if heat:
+        heat.install_mcp(mcp)
     return mcp

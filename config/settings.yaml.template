@@ -189,3 +189,14 @@ notebook:
   hub:
     url: "http://127.0.0.1:4010"
     key_env: "HUB_KEY"      # environment variable holding the gateway's key for the hub
+
+# Heat (needs the notebook): what the owner takes up again warms what it is linked to,
+# and the vault that was there before is imported. Off: the attention section above rules.
+# The first start with this on imports the vault: heat from the last real touch, nothing
+# moved or rewritten. Who wrote what is decided by <folder>/Regole/origini.yaml.
+heat:
+  enabled: false
+  machine_agents: []        # key labels whose reads and writes never warm (e.g. a daily briefing)
+  # Every number in core/heat.py DEFAULTS can be overridden here, e.g.:
+  # push: {scrittura: 0.5, uso: 0.3, apertura: 0.2}
+  # step_factor: 0.5

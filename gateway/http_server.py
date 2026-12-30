@@ -46,6 +46,7 @@ from core.utils import node_id_from_path, readable_name as _readable_name
 from core.authz import (validate_api_keys, format_validation_error, normalize_key_config,
                         territory_allows, filter_by_read, agent_label)
 from core import node_service, thermal_backup
+from gateway import heat_ports
 from butler.initiative import InitiativeEngine
 from workers.gardener import Gardener
 from workers.file_watcher import WikiSyncHandler, _is_indexable_md
@@ -156,6 +157,7 @@ try:
     # KuzuManager's 512 MB default (prevents the ~80%-of-RAM default buffer pool).
     _kuzu_pool_mb = config.get('database', {}).get('kuzu_buffer_pool_mb')
     _kuzu_pool_bytes = int(_kuzu_pool_mb) * 1024 * 1024 if _kuzu_pool_mb else None
+    _graph_is_new = not os.path.exists(os.path.join(BASE_DIR, "data", "kuzu_main"))
     kuzu_mgr = KuzuManager(db_path=os.path.join(BASE_DIR, "data", "kuzu_main"),
                            buffer_pool_size=_kuzu_pool_bytes)
     vector_store = VectorStore(db_path=os.path.join(BASE_DIR, "data", "chroma_db"), embedding_config=config.get('llm', {}).get('embeddings'))
@@ -172,7 +174,10 @@ try:
 
     # File Watcher runs inside the Gateway to hold the exclusive KuzuDB writer lock
     logger.info(f"Starting internal FileWatcher on {KNOWLEDGE_DIR}...")
+    heat = heat_ports.build(config, KNOWLEDGE_DIR, os.path.join(BASE_DIR, "data"), am, notebook)
     event_handler = WikiSyncHandler(kuzu_mgr, vector_store, KNOWLEDGE_DIR, am=am, llm=llm)
+    if heat:
+        event_handler.origins = heat.origins
     # Cold boot: pass 1 builds the basename index, pass 2 syncs all files
     event_handler._build_basename_index()
     import os as _os
@@ -197,6 +202,8 @@ try:
     THERMAL_STATE_PATH = os.path.join(KNOWLEDGE_DIR, "_system", "thermal_state.json")
     if THERMAL_BACKUP_ENABLED:
         os.makedirs(os.path.dirname(THERMAL_STATE_PATH), exist_ok=True)
+    if heat:
+        heat.start(THERMAL_STATE_PATH, _graph_is_new)
     observer = Observer()
     observer.schedule(event_handler, KNOWLEDGE_DIR, recursive=True)
     observer.start()
@@ -205,7 +212,7 @@ try:
 
     from workers.gardener import Gardener
     gd = Gardener(am, config=config, vector_store=vector_store)
-    mcp_instance = create_mcp_server(kuzu_mgr, vector_store, am, gd, config, KNOWLEDGE_DIR, notebook=notebook)
+    mcp_instance = create_mcp_server(kuzu_mgr, vector_store, am, gd, config, KNOWLEDGE_DIR, notebook=notebook, heat=heat)
     if notebook:
         notebook.hub.start_retry()
     mcp_app = mcp_instance.streamable_http_app()
@@ -228,7 +235,7 @@ try:
                     logger.error(f"Ghost reconcile error: {_e}")
             # Thermal-state snapshot (best-effort, never raises out of the module).
             if THERMAL_BACKUP_ENABLED:
-                thermal_backup.export(kuzu_mgr, THERMAL_STATE_PATH)
+                thermal_backup.export(kuzu_mgr, THERMAL_STATE_PATH, am.heat)
             time.sleep(_gardener_interval)
     threading.Thread(target=_gardener_loop, daemon=True, name="gardener").start()
     logger.info(f"Gardener thread started (interval: {_gardener_interval}s)")
@@ -257,7 +264,7 @@ async def lifespan(app):
             # Snapshot the thermal state one last time (before closing Kuzu) so a
             # voluntary restart always leaves the freshest possible backup.
             if THERMAL_BACKUP_ENABLED:
-                thermal_backup.export(kuzu_mgr, THERMAL_STATE_PATH)
+                thermal_backup.export(kuzu_mgr, THERMAL_STATE_PATH, am.heat)
             # Clean shutdown: checkpoint + close KuzuDB so SIGTERM (systemctl
             # stop|restart) never leaves a bloated WAL for the next boot to
             # replay into a "buffer pool is full" OOM loop.
@@ -450,7 +457,7 @@ def search(q: str, scopes: Optional[str] = None, api_auth: Dict[str, List[str]] 
 
     # 2. Thermal stimulus and fetch neighbors from Kuzu (use path-based ID),
     #    filtered to the read territory so we never surface off-limits links.
-    am.record_interaction(node_id, interaction_type="mcp_query", agent=api_auth.get("agent", ""))
+    am.record_search(node_id, q, agent=api_auth.get("agent", ""))
     neighbors_data = kuzu_mgr.get_neighbors(node_id, scopes=scope_filter)
     neighbors_data = filter_by_read(neighbors_data, read_grants, "node_name")
 
@@ -826,6 +833,8 @@ def update_project_api(proj: ProjectUpdate, api_auth: Dict[str, List[str]] = Dep
 
 if notebook:
     notebook.install_rest(app, verify_api_key)
+if heat:
+    heat.install_rest(app, verify_api_key)
 
 # Mount MCP behind the auth middleware. FastAPI's Depends(verify_api_key) does
 # NOT propagate to mounted sub-apps, so without this wrapper the entire MCP

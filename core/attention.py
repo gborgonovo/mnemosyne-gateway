@@ -35,6 +35,9 @@ class AttentionModel:
     (file edit > MCP query > proximity), and dormant node resurfacing.
     """
 
+    # core.heat.Heat when the new heat is on: it then decides what warms and what cools.
+    heat = None
+
     def __init__(self, kuzu_manager, config: dict, event_bus=None):
         self.kuzu_mgr = kuzu_manager
         self.eb = event_bus
@@ -83,6 +86,8 @@ class AttentionModel:
         Apply type-specific decay proportional to real elapsed time.
         Retroactively correct for any downtime using last_decay_applied timestamp.
         """
+        if self.heat:
+            return self.heat.decay()
         logger.info("Applying per-node temporal decay...")
         self.kuzu_mgr.apply_decay_per_node(self.decay_rates)
 
@@ -94,6 +99,10 @@ class AttentionModel:
         interaction_type: 'file_edit' | 'mcp_query' | 'proximity'
         agent: calling client's label, telemetry only (see KuzuManager.usage_stats).
         """
+        if self.heat:
+            if interaction_type == "file_edit" and self.heat.warms(node_name):
+                self.heat.warm(node_name, "scrittura", agent=agent)
+            return
         update_ts = interaction_type != "proximity"
 
         if interaction_type == "file_edit":
@@ -115,6 +124,15 @@ class AttentionModel:
 
         if interaction_type != "proximity":
             self._propagate_proximity(node_name)
+
+    def record_search(self, node_name: str, query: str, agent: str = ""):
+        """A note returned by a search. With the new heat this is only counted, unless the
+        query is the note's own name: then someone asked for that note."""
+        if not self.heat:
+            return self.record_interaction(node_name, interaction_type="mcp_query", agent=agent)
+        self.kuzu_mgr.count_query(node_name, agent)
+        if self.heat.is_named(node_name, query):
+            self.heat.warm(node_name, "apertura", agent=agent, words=query)
 
     def _propagate_proximity(self, source_node_name: str):
         """Apply a small proximity boost to direct neighbors of an interacted node."""
@@ -144,6 +162,8 @@ class AttentionModel:
         Apply a small boost to dormant nodes so they surface in the briefing.
         Capped at dormant_ceiling to avoid competing with genuinely active nodes.
         """
+        if self.heat:
+            return  # nothing warms at random: a thread that cools is a signal, not a push
         dormant_nodes = self.kuzu_mgr.get_dormant_nodes(
             scopes=scopes,
             min_interactions=self.dormant_min_interactions,
